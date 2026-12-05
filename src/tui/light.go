@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,7 +33,7 @@ const (
 const DefaultTtyDevice string = "/dev/tty"
 
 var offsetRegexp = regexp.MustCompile("\x00?\x1b\\[([0-9]+);([0-9]+)R")
-var offsetRegexpBegin = regexp.MustCompile("^\x1b\\[[0-9]+;[0-9]+R")
+var offsetRegexpBegin = regexp.MustCompile("^\x1b\\[([0-9]+);([0-9]+)R")
 
 // DECRPM reply to the DECRQM query for bracketed paste mode. Ps is 1 or 3 when
 // the mode was already set, 2 or 4 when reset, 0 when the terminal does not
@@ -187,6 +188,9 @@ type LightRenderer struct {
 	maxHeightFunc func(int) int
 	showCursor    bool
 	mutex         sync.Mutex
+
+	mouseOffsetColumn   int
+	mouseOffsetDeadline time.Time
 
 	// Whether bracketed paste was already on before we enabled it. Nil when
 	// the terminal did not answer the query.
@@ -682,13 +686,15 @@ func (r *LightRenderer) parseEscSequence(sz *int) Event {
 		return Event{Esc, 0, nil}
 	}
 
-	loc := offsetRegexpBegin.FindIndex(r.buffer)
-	if loc != nil && loc[0] == 0 {
-		*sz = loc[1]
+	if reply := offsetRegexpBegin.FindSubmatch(r.buffer); reply != nil {
+		*sz = len(reply[0])
+		if row := atoi(string(reply[1]), 0); row > 0 {
+			r.acceptMouseOffset(row-1, atoi(string(reply[2]), 0))
+		}
 		return Event{Invalid, 0, nil}
 	}
 
-	loc = pasteModeRegexpBegin.FindIndex(r.buffer)
+	loc := pasteModeRegexpBegin.FindIndex(r.buffer)
 	if loc != nil && loc[0] == 0 {
 		*sz = loc[1]
 		return Event{Invalid, 0, nil}
@@ -1199,13 +1205,17 @@ func (r *LightRenderer) mouseSequence(sz *int) Event {
 
 	t := atoi(elems[0], -1)
 	x := atoi(elems[1], -1) - 1
-	y := atoi(elems[2], -1) - 1 - r.yoffset
+	y := atoi(elems[2], -1) - 1
 	if t < 0 || x < 0 {
 		return Event{Invalid, 0, nil}
 	}
 	*sz += end + 1
 
 	down := rest[end] == 'M'
+	r.mutex.Lock()
+	pending := time.Now().Before(r.mouseOffsetDeadline)
+	y -= r.yoffset
+	r.mutex.Unlock()
 
 	scroll := 0
 	wheel := t >= 64
@@ -1226,6 +1236,14 @@ func (r *LightRenderer) mouseSequence(sz *int) Event {
 	alt := t&0b01000 > 0
 	shift := t&0b00100 > 0
 	drag := t&0b100000 > 0 // 32
+
+	if pending {
+		if down || wheel {
+			return Event{Invalid, 0, nil}
+		}
+		// End any drag without delivering a click at stale coordinates.
+		return Event{Mouse, 0, &MouseEvent{Y: -1, X: -1, Left: left, Ctrl: ctrl, Alt: alt, Shift: shift}}
+	}
 
 	if wheel {
 		return Event{Mouse, 0, &MouseEvent{y, x, scroll, false, false, false, ctrl, alt, shift}}
@@ -1333,12 +1351,62 @@ func (r *LightRenderer) Resume(clear bool, sigcont bool) {
 }
 
 func (r *LightRenderer) Clear() {
+	r.clear(0)
+}
+
+func (r *LightRenderer) ClearOnResize(columns int) {
+	r.clear(columns)
+}
+
+func (r *LightRenderer) clear(resizeColumns int) {
 	if r.fullscreen {
 		r.csi("H")
 	}
 	r.origin()
+	if resizeColumns > 0 && !r.fullscreen && r.mouse && runtime.GOOS != "windows" {
+		r.requestMouseOffset(resizeColumns)
+	}
 	r.csi("J")
 	r.flush()
+}
+
+func (r *LightRenderer) requestMouseOffset(columns int) {
+	r.mutex.Lock()
+	// Use a different column on each redraw to identify replies without
+	// depending on replies to earlier requests. Avoid columns 2 through 8,
+	// which can also appear in the escape sequence for modified F3.
+	column := 1
+	if columns >= 9 {
+		column = max(9, r.mouseOffsetColumn+1)
+		if column > columns {
+			column = 9
+		}
+	}
+	r.mouseOffsetColumn = column
+	r.mouseOffsetDeadline = time.Now().Add(queryTimeout)
+	r.mutex.Unlock()
+
+	if column > 1 {
+		r.csi(fmt.Sprintf("%dG", column))
+	}
+	// Either report is sufficient. A dropped reply needs no separate timer
+	// or redraw to retry. GetChar handles both replies asynchronously.
+	r.csi(offsetQuery.seq)
+	r.csi(offsetQuery.seq)
+	if column > 1 {
+		r.csi("G")
+	}
+}
+
+func (r *LightRenderer) acceptMouseOffset(row int, column int) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	if !r.mouseOffsetDeadline.IsZero() && column == r.mouseOffsetColumn {
+		r.mouseOffsetDeadline = time.Time{}
+		r.yoffset = row
+		r.clicks = nil
+		r.prevDownTime = time.Time{}
+	}
 }
 
 func (r *LightRenderer) NeedScrollbarRedraw() bool {
@@ -1384,6 +1452,8 @@ func (r *LightRenderer) Close() {
 }
 
 func (r *LightRenderer) Top() int {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
 	return r.yoffset
 }
 

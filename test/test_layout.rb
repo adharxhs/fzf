@@ -174,6 +174,22 @@ class TestLayout < TestInteractive
     tmux.until { assert_block(before, it) }
   end
 
+  def test_partial_height_mouse_after_resize
+    assert system('tmux', 'resize-window', '-t', tmux.win, '-x', '80', '-y', '40')
+    # Start near the bottom so shrinking the pane moves the finder up.
+    tmux.send_keys "printf '\\033[H\\033[2J'; seq 34; seq 1 100 | FZF_DEFAULT_OPTS_FILE= #{fzf('--height=40%')}", :Enter
+    before = tmux.until { |lines| lines.include?('  14') && lines.include?('  4') }
+
+    assert system('tmux', 'resize-window', '-t', tmux.win, '-x', '80', '-y', '35')
+    after = tmux.until { |lines| lines.include?('  12') && lines.include?('  4') && !lines.include?('  14') }
+    row = after.index('  4')
+    refute_equal before.index('  4'), row
+
+    tmux.click(3, row + 1)
+    tmux.send_keys :Enter
+    assert_equal '4', fzf_output
+  end
+
   def test_height_range_fit
     tmux.send_keys 'seq 3 | fzf --height ~100% --info=inline --border rounded', :Enter
     expected = <<~OUTPUT

@@ -5717,8 +5717,12 @@ func replacePlaceholder(params replacePlaceholderParams) (string, []string) {
 	return replaced, tempFiles
 }
 
-func (t *Terminal) fullRedraw() {
-	t.tui.Clear()
+func (t *Terminal) fullRedraw(resized bool) {
+	if renderer, ok := t.tui.(*tui.LightRenderer); resized && ok {
+		renderer.ClearOnResize(t.termSize.Columns)
+	} else {
+		t.tui.Clear()
+	}
 	t.tui.Refresh()
 	t.printAll()
 }
@@ -5857,7 +5861,7 @@ func (t *Terminal) executeCommand(template string, forcePlus bool, background bo
 		t.tui.Resume(true, false)
 		t.mutex.Lock()
 		// NOTE: Using t.reqBox.Set(reqFullRedraw...) instead can cause a deadlock
-		t.fullRedraw()
+		t.fullRedraw(false)
 		t.flush()
 	} else {
 		t.mutex.Unlock()
@@ -6789,7 +6793,7 @@ func (t *Terminal) Loop() error {
 						if req == reqRedraw {
 							t.printAll()
 						} else {
-							t.fullRedraw()
+							t.fullRedraw(req == reqResize)
 						}
 						if wasHidden && t.hasPreviewWindow() {
 							refreshPreview(t.previewOpts.command)

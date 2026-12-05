@@ -144,6 +144,73 @@ func TestQueryStartupTerminalApp(t *testing.T) {
 	}
 }
 
+func TestMouseOffsetAfterResize(t *testing.T) {
+	press := "\x1b[<0;3;28M"
+	release := "\x1b[<0;3;28m"
+	r, written := replyingTerminal(t, press+release+"x\x1b[25;9R"+press+"y\x1b[20;10R"+press)
+	r.mouse = true
+	r.yoffset = 24
+	r.Clear()
+	r.ClearOnResize(80)
+	r.ClearOnResize(80)
+
+	// Keep processing keys while waiting. A reply from the first redraw
+	// must not enable mouse input against the second redraw's geometry.
+	want := []struct {
+		kind EventType
+		char rune
+		row  int
+	}{
+		{kind: Invalid},
+		{kind: Mouse, row: -1},
+		{kind: Rune, char: 'x'},
+		{kind: Invalid},
+		{kind: Invalid},
+		{kind: Rune, char: 'y'},
+		{kind: Invalid},
+		{kind: Mouse, row: 8},
+	}
+	for index, expected := range want {
+		event := r.GetChar(false)
+		if event.Type != expected.kind || event.Char != expected.char {
+			t.Fatalf("event %d: got %v %q, want %v %q", index, event.Type, event.Char, expected.kind, expected.char)
+		}
+		if expected.kind == Mouse && event.MouseEvent.Y != expected.row {
+			t.Fatalf("event %d: mouse row = %d, want %d", index, event.MouseEvent.Y, expected.row)
+		}
+	}
+	output := written()
+	for _, column := range []string{"9", "10"} {
+		if want := "\x1b[" + column + "G\x1b[6n\x1b[6n\x1b[G"; !strings.Contains(output, want) {
+			t.Fatalf("missing cursor position queries at column %s", column)
+		}
+	}
+}
+
+func TestMouseOffsetAfterDroppedReply(t *testing.T) {
+	press := "\x1b[<0;3;28M"
+	r, written := replyingTerminal(t, press+"\x1b[20;10R"+press)
+	r.mouse = true
+	r.yoffset = 24
+	r.ClearOnResize(80)
+
+	// Both replies from the first redraw are lost. After the timeout, mouse
+	// input works with the last known offset until a new report arrives.
+	r.mouseOffsetDeadline = time.Now().Add(-time.Second)
+	if event := r.GetChar(false); event.Type != Mouse || event.MouseEvent.Y != 3 {
+		t.Fatalf("mouse event after timeout: %+v", event)
+	}
+
+	r.ClearOnResize(80)
+	if event := r.GetChar(false); event.Type != Invalid {
+		t.Fatalf("cursor report became input: %+v", event)
+	}
+	if event := r.GetChar(false); event.Type != Mouse || event.MouseEvent.Y != 8 {
+		t.Fatalf("mouse event after a fresh report: %+v", event)
+	}
+	written()
+}
+
 // The second-chance read has no time limit, so a key typed long after an
 // unfinished sequence must not be dropped with it.
 func TestLateKeyAfterUnfinishedSequence(t *testing.T) {
